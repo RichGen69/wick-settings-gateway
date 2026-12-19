@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.wick/
+wick.db*
+*.key
+MASTER_STOP
+mock_device.json
