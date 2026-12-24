@@ -323,5 +323,32 @@ class TestHTTP(Base):
         self.assertTrue(self.req("/v1/admin/verify", token=admin)[1]["result"]["ok"])
 
 
+class TestHardening(Base):
+    def test_undo_negative_n_clamped_not_unlimited(self):
+        wick = self.agent("WICK")
+        self.put(wick, value=90); self.put(wick, value=80)
+        out = self.gw.undo(n=-1)
+        self.assertEqual(len(out), 1)  # clamped to 1, not every journal entry
+
+    def test_undo_non_int_rejected(self):
+        with self.assertRaises(ws.InvalidRequest):
+            self.gw.undo(n="all")
+
+    def test_bool_and_nan_caveats_rejected(self):
+        self.assertFalse(ws._valid_caveat({"t": "depth", "max": True}))
+        self.assertFalse(ws._valid_caveat({"t": "expires", "ts": float("nan")}))
+        self.assertFalse(ws._valid_caveat({"t": "expires", "ts": float("inf")}))
+
+    def test_bad_ttl_rejected(self):
+        for bad in (-5, 0, float("nan"), float("inf"), True):
+            with self.assertRaises(ws.InvalidRequest):
+                self.gw.mint("WICK", ttl=bad)
+
+    def test_confirm_non_int_journal_id_rejected(self):
+        wick = self.agent("WICK")
+        with self.assertRaises(ws.InvalidRequest):
+            self.gw.call(wick, "confirm", journal_id="x")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

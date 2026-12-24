@@ -60,6 +60,7 @@ import hashlib
 import hmac
 import inspect
 import json
+import math
 import os
 import re
 import secrets
@@ -331,11 +332,12 @@ def _valid_caveat(cv: Any) -> bool:
         return False
     t = cv.get("t")
     if t == "expires":
-        return isinstance(cv.get("ts"), (int, float))
+        ts = cv.get("ts")
+        return isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)
     if t == "readonly":
         return True
     if t == "depth":
-        return isinstance(cv.get("max"), int) and 0 <= cv["max"] <= 8
+        return type(cv.get("max")) is int and 0 <= cv["max"] <= 8
     if t == "label":
         return isinstance(cv.get("v"), str) and bool(SAFE_LABEL.match(cv["v"]))
     if t in ("targets", "actions"):
@@ -375,6 +377,9 @@ def build_caveats(ttl: Optional[float] = None, readonly: bool = False,
                   targets: Optional[List[str]] = None, actions: Optional[List[str]] = None,
                   label: Optional[str] = None) -> List[dict]:
     cav: List[dict] = []
+    if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float))
+                            or not math.isfinite(ttl) or ttl <= 0):
+        raise InvalidRequest("ttl must be a positive finite number of seconds")
     if label:
         cav.append({"t": "label", "v": label})
     if ttl:
@@ -831,6 +836,12 @@ class Gateway:
         if not n:
             raise InvalidRequest("approval was decided concurrently")
         prof = self.profile_for(r["agent"])
+        if not prof:
+            raise InvalidRequest("requesting agent profile no longer exists")
+        if r["token_id"]:
+            tok = self.store.q("SELECT expires FROM tokens WHERE id=?", (r["token_id"],))
+            if tok and tok[0]["expires"] is not None and now() > tok[0]["expires"]:
+                raise AuthError("the requesting token has expired")
         caller = Caller(agent=r["agent"], profile=prof, lineage=r["lineage"], kind="agent", token_id=r["token_id"])
         params = json.loads(r["params"])
         reason = params.pop("_reason", "")
@@ -852,6 +863,9 @@ class Gateway:
         return {"id": aid, "status": "executed", "result": res}
 
     def undo(self, n: int = 1, agent: Optional[str] = None, by: str = "ADMIN") -> List[dict]:
+        if isinstance(n, bool) or not isinstance(n, int):
+            raise InvalidRequest("n must be an integer")
+        n = max(1, min(n, 500))  # negative LIMIT means unlimited in SQLite — never allow it
         sql = "SELECT * FROM journal WHERE undone=0 " + ("AND agent=? " if agent else "") + "ORDER BY id DESC LIMIT ?"
         rows = self.store.q(sql, ((agent.upper(), n) if agent else (n,)))
         return [self._undo_entry(r, by) for r in rows]
@@ -1122,6 +1136,8 @@ class Gateway:
 
     def _h_confirm(self, c: Caller, journal_id: int) -> dict:
         self._gate(c, "confirm")
+        if isinstance(journal_id, bool) or not isinstance(journal_id, int):
+            raise InvalidRequest("journal_id must be an integer")
         rows = self.store.q("SELECT agent FROM journal WHERE id=?", (int(journal_id),))
         if not rows or rows[0]["agent"] != c.agent:
             raise PermissionDenied("no such change for this agent")
@@ -1203,10 +1219,13 @@ class Gateway:
         due = now() + self.revert_window
         with self.store.tx() as db:
             db.execute("INSERT OR REPLACE INTO reverts VALUES(?,?,?)", (jid, due, "armed"))
-        self._procs = [p for p in getattr(self, "_procs", []) if p.poll() is None]
-        self._procs.append(subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_revert", str(jid)],
+        proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_revert", str(jid)],
                          env=dict(os.environ, WICK_HOME=str(self.home)), start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._procs = [p for p in getattr(self, "_procs", []) if p.poll() is None] + [proc]
+        # Reaper: hold the Popen reference until wait() reaps the child, so a
+        # garbage-collected Gateway never leaks a zombie / ResourceWarning.
+        threading.Thread(target=proc.wait, daemon=True, name=f"wick-revert-reaper-{jid}").start()
         return self.revert_window
 
     def run_revert(self, jid: int) -> None:
@@ -1281,6 +1300,7 @@ class Gateway:
 
         class H(BaseHTTPRequestHandler):
             server_version = "WickGateway/" + VERSION
+            timeout = 10  # slow-loris guard on request reads
 
             def log_message(self, *a):  # silence default stderr logging
                 pass
@@ -1306,6 +1326,8 @@ class Gateway:
                     params: dict = {}
                     if method == "POST":
                         n = int(self.headers.get("Content-Length") or 0)
+                        if n < 0:
+                            raise InvalidRequest("invalid Content-Length")
                         if n > 65536:
                             raise InvalidRequest("body too large")
                         params = json.loads(self.rfile.read(n) or b"{}") if n else {}
@@ -1343,6 +1365,7 @@ class Gateway:
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.end_headers()
 
+        ThreadingHTTPServer.daemon_threads = True
         srv = ThreadingHTTPServer((host, port), H)
         if host not in ("127.0.0.1", "localhost", "::1"):
             print("WARNING: serving on a non-loopback address without TLS. Put it behind a TLS "
