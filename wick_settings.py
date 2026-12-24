@@ -80,7 +80,7 @@ VERSION = "2.0.0"
 SAFE_ID = re.compile(r"^[A-Za-z0-9_.\-]{1,80}$")
 SAFE_LABEL = re.compile(r"^[A-Za-z0-9_.\-]{1,32}$")
 SENSITIVE_RE = re.compile(
-    r"(password|passwd|secret|token|credential|android_id|imei|serial|_pin|pin_|bluetooth_address|mac_address)",
+    r"(password|passwd|secret|token|credential|android_id|imei|serial|(^|_)pin(_|$)|bluetooth_address|mac_address)",
     re.I,
 )
 NAMESPACES = ("system", "global", "secure")
@@ -88,7 +88,8 @@ FLAP_LIMIT = 6          # changes to one target inside FLAP_WINDOW trip quaranti
 FLAP_WINDOW = 60.0
 QUARANTINE_SECS = 300.0
 APPROVAL_TTL = 900.0
-ACTION_COST = {"get": 1, "snapshot": 4, "put": 5, "toggle": 10, "volume": 5, "spawn": 1, "confirm": 0}
+# status costs 1 on purpose: it probes the device (adb battery), so polling must not be free.
+ACTION_COST = {"get": 1, "snapshot": 4, "put": 5, "toggle": 10, "volume": 5, "spawn": 1, "confirm": 0, "status": 1}
 WRITE_ACTIONS = {"put", "toggle", "volume"}
 TARGETED_ACTIONS = {"get", "put", "toggle", "volume"}
 AGENT_ACTIONS = ("get", "put", "toggle", "volume", "snapshot", "spawn", "confirm", "status")
@@ -294,19 +295,59 @@ DEFAULT_PROFILES: List[Profile] = [
 ]
 
 
+def _valid_pattern(x: Any) -> bool:
+    # Bounded fnmatch patterns only: many stars / character classes can
+    # turn fnmatch's regex translation into a backtracking trap.
+    return isinstance(x, str) and 0 < len(x) <= 80 and x.count("*") <= 4 and "[" not in x
+
+
+def _validate_profile(p: Profile) -> None:
+    if not isinstance(p.name, str) or not SAFE_ID.match(p.name):
+        raise InvalidRequest(f"profile name {p.name!r} is not a safe id")
+    for field_name in ("read", "write", "toggle", "volume", "approval"):
+        v = getattr(p, field_name)
+        if not isinstance(v, (list, tuple)) or not all(_valid_pattern(x) for x in v):
+            raise InvalidRequest(f"profile {p.name}: {field_name} must be a list of bounded patterns")
+        setattr(p, field_name, tuple(v))
+    # NaN/inf/negative rate values would silently disable rate limiting
+    # (every comparison against NaN is False), so they are policy errors.
+    if isinstance(p.rate_capacity, bool) or not isinstance(p.rate_capacity, (int, float)) \
+            or not math.isfinite(p.rate_capacity) or not (1 <= p.rate_capacity <= 10000):
+        raise InvalidRequest(f"profile {p.name}: rate_capacity must be finite, 1..10000")
+    if isinstance(p.rate_refill, bool) or not isinstance(p.rate_refill, (int, float)) \
+            or not math.isfinite(p.rate_refill) or not (0 <= p.rate_refill <= 1000):
+        raise InvalidRequest(f"profile {p.name}: rate_refill must be finite, 0..1000")
+    if type(p.max_depth) is not int or not (0 <= p.max_depth <= 8):
+        raise InvalidRequest(f"profile {p.name}: max_depth must be an int, 0..8")
+    if p.match is not None:
+        if not isinstance(p.match, str) or len(p.match) > 200:
+            raise InvalidRequest(f"profile {p.name}: match must be a short regex string")
+        re.compile(p.match)  # invalid regex must fail at load, not per-request
+
+
 def load_profiles(home: Path) -> List[Profile]:
     """Defaults, overridden by name from <home>/policy.json if present."""
-    profiles = {p.name: p for p in DEFAULT_PROFILES}
+    # Copy defaults: Profile is mutable, and sharing the module-level
+    # objects would leak one Gateway's policy edits into every other.
+    from dataclasses import replace as _dc_replace
+    profiles = {p.name: _dc_replace(p) for p in DEFAULT_PROFILES}
     path = home / "policy.json"
     if path.exists():
         try:
             data = json.loads(path.read_text())
+            if not isinstance(data, dict) or not isinstance(data.get("profiles", []), list):
+                raise InvalidRequest("top level must be an object with a profiles list")
             for raw in data.get("profiles", []):
-                fields = {k: (tuple(v) if isinstance(v, list) else v)
-                          for k, v in raw.items() if k in Profile.__dataclass_fields__}
+                if not isinstance(raw, dict):
+                    raise InvalidRequest("each profile must be an object")
+                fields = {k: v for k, v in raw.items() if k in Profile.__dataclass_fields__}
                 p = Profile(**fields)
-                p.name = p.name.upper()
+                if isinstance(p.name, str):
+                    p.name = p.name.upper()
+                _validate_profile(p)
                 profiles[p.name] = p
+        except InvalidRequest:
+            raise
         except Exception as e:  # fail loudly: a broken policy must not silently fall back
             raise InvalidRequest(f"policy.json is invalid: {e}")
     return list(profiles.values())
@@ -342,11 +383,17 @@ def _valid_caveat(cv: Any) -> bool:
         return isinstance(cv.get("v"), str) and bool(SAFE_LABEL.match(cv["v"]))
     if t in ("targets", "actions"):
         a = cv.get("allow")
-        return isinstance(a, list) and len(a) <= 64 and all(isinstance(x, str) and len(x) <= 80 for x in a)
+        return isinstance(a, list) and len(a) <= 64 and all(_valid_pattern(x) for x in a)
     return False  # unknown caveat -> fail closed
 
 
+MAX_TOKEN_LEN = 8192
+MAX_CAVEATS = 64
+
+
 def _split(token: str) -> Tuple[dict, bytes]:
+    if not isinstance(token, str) or len(token) > MAX_TOKEN_LEN:
+        raise AuthError("malformed token")
     try:
         prefix, body, sig = token.split(".")
         if prefix != "wk1":
@@ -367,6 +414,8 @@ def attenuate(token: str, caveats: List[dict]) -> str:
         if not _valid_caveat(cv):
             raise InvalidRequest(f"invalid caveat: {cv}")
     body, sig = _split(token)
+    if len(body.get("cav", [])) + len(caveats) > MAX_CAVEATS:
+        raise InvalidRequest(f"token would exceed {MAX_CAVEATS} caveats")
     for cv in caveats:
         sig = hmac.new(sig, _canon(cv), hashlib.sha256).digest()
     body["cav"] = list(body.get("cav", [])) + caveats
@@ -378,8 +427,14 @@ def build_caveats(ttl: Optional[float] = None, readonly: bool = False,
                   label: Optional[str] = None) -> List[dict]:
     cav: List[dict] = []
     if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float))
-                            or not math.isfinite(ttl) or ttl <= 0):
-        raise InvalidRequest("ttl must be a positive finite number of seconds")
+                            or not math.isfinite(ttl) or ttl <= 0 or ttl > 10 * 365 * 86400):
+        raise InvalidRequest("ttl must be a positive finite number of seconds (max 10 years)")
+    for name, v in (("targets", targets), ("actions", actions)):
+        if v is not None and (isinstance(v, str) or not isinstance(v, (list, tuple))
+                              or not all(isinstance(x, str) for x in v)):
+            raise InvalidRequest(f"{name} must be a list of strings")
+    if label is not None and (not isinstance(label, str) or not SAFE_LABEL.match(label)):
+        raise InvalidRequest("label must be 1-32 chars of letters, digits, _ . -")
     if label:
         cav.append({"t": "label", "v": label})
     if ttl:
@@ -412,8 +467,11 @@ class Macaroons:
             raise AuthError("missing token")
         body, sig = _split(token)
         try:
-            mid, agent, cav = str(body["id"]), str(body["agent"]), body["cav"]
-            assert isinstance(cav, list) and all(_valid_caveat(c) for c in cav)
+            assert isinstance(body, dict)
+            assert isinstance(body["id"], str) and isinstance(body["agent"], str)
+            assert len(body["id"]) <= 80 and len(body["agent"]) <= 80
+            mid, agent, cav = body["id"], body["agent"], body["cav"]
+            assert isinstance(cav, list) and len(cav) <= MAX_CAVEATS and all(_valid_caveat(c) for c in cav)
         except Exception:
             raise AuthError("malformed token")
         calc = hmac.new(self.key, b"wk1|" + mid.encode() + b"|" + agent.encode(), hashlib.sha256).digest()
@@ -457,14 +515,17 @@ class AdbDevice(Device):
 
     def __init__(self, serial: Optional[str] = None):
         self.serial = serial or os.environ.get("WICK_ADB_SERIAL")
+        if self.serial and (self.serial.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in self.serial)):
+            raise InvalidRequest("WICK_ADB_SERIAL looks like an option or contains whitespace; refusing")
         self._wireless: Optional[bool] = None
+        self._wireless_at = 0.0
 
     def _base(self) -> List[str]:
         return ["adb"] + (["-s", self.serial] if self.serial else [])
 
     def _run(self, args: List[str], timeout: int = 15) -> Tuple[int, str, str]:
         try:
-            p = subprocess.run(self._base() + ["shell"] + list(args), capture_output=True, text=True, timeout=timeout)
+            p = subprocess.run(self._base() + ["shell"] + list(args), capture_output=True, text=True, errors="replace", timeout=timeout)
         except FileNotFoundError:
             raise DeviceError("adb not found on PATH")
         except subprocess.TimeoutExpired:
@@ -474,21 +535,27 @@ class AdbDevice(Device):
     def _must(self, args: List[str]) -> str:
         rc, out, err = self._run(args)
         if rc != 0:
-            raise DeviceError(err or out or f"adb failed: {' '.join(args)}")
+            msg = re.sub(r"[\x00-\x1f\x7f]", " ", err or out)[:300]
+            raise DeviceError(msg or f"adb failed: {' '.join(args)}")
         return out
 
     @property
     def is_wireless(self) -> bool:
-        if self._wireless is None:
-            serial = self.serial
-            if not serial:
+        # Cached briefly, not forever: the phone can move USB <-> wireless
+        # under a long-running server and the lockout guard must follow.
+        if self._wireless is None or now() - self._wireless_at > 30:
+            serials = [self.serial] if self.serial else []
+            if not serials:
                 try:
-                    p = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=10)
-                    lines = [l.split()[0] for l in p.stdout.splitlines()[1:] if l.strip().endswith("device")]
-                    serial = lines[0] if lines else ""
+                    p = subprocess.run(["adb", "devices"], capture_output=True, text=True,
+                                       errors="replace", timeout=10)
+                    serials = [l.split()[0] for l in p.stdout.splitlines()[1:]
+                               if l.strip().endswith("device") and l.split()]
                 except Exception:
-                    serial = ""
-            self._wireless = ":" in serial or "tls" in serial
+                    serials = []
+            # Any wireless device in play -> guard on (fail safe).
+            self._wireless = any(":" in x or "tls" in x for x in serials)
+            self._wireless_at = now()
         return self._wireless
 
     def get(self, ns, key): return self._must(["settings", "get", ns, key])
@@ -528,6 +595,7 @@ class MockDevice(Device):
 
     def __init__(self, path: Path, wireless: bool = False):
         self.path, self._w = path, wireless
+        self._lock = threading.RLock()
         if not path.exists():
             self._save({
                 "s": {
@@ -545,32 +613,60 @@ class MockDevice(Device):
 
     @property
     def is_wireless(self): return self._w
-    def _load(self): return json.loads(self.path.read_text())
+
+    def _load(self):
+        try:
+            d = json.loads(self.path.read_text())
+            assert isinstance(d, dict) and isinstance(d["s"], dict) and isinstance(d["vol"], dict)
+            return d
+        except Exception:
+            raise DeviceError(f"mock device file {self.path} is corrupt; delete it to reseed")
 
     def _save(self, d):
-        tmp = self.path.with_suffix(".tmp")
+        # Unique tmp per writer: a shared .tmp races under threaded HTTP.
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(d))
         os.replace(tmp, self.path)
 
-    def get(self, ns, key): return self._load()["s"].get(f"{ns}:{key}", "null")
+    def get(self, ns, key):
+        with self._lock:
+            return self._load()["s"].get(f"{ns}:{key}", "null")
 
     def put(self, ns, key, value):
-        d = self._load(); d["s"][f"{ns}:{key}"] = value; self._save(d)
+        with self._lock:
+            d = self._load(); d["s"][f"{ns}:{key}"] = value; self._save(d)
 
     def delete(self, ns, key):
-        d = self._load(); d["s"].pop(f"{ns}:{key}", None); self._save(d)
+        with self._lock:
+            d = self._load(); d["s"].pop(f"{ns}:{key}", None); self._save(d)
 
     def toggle(self, name, on):
         spec = TOGGLE_STATE.get(name)
         if spec:
             self.put(spec[0], spec[1], TOGGLE_ON_VALUE[name] if on else spec[2])
+        else:  # nfc has no settings key; keep honest mock state anyway
+            self.put("mock", f"toggle_{name}", "1" if on else "0")
 
-    def get_volume(self, idx): return int(self._load()["vol"][str(idx)])
+    def probe(self, name):
+        if name not in TOGGLE_STATE:
+            val = self.get("mock", f"toggle_{name}")
+            return None if val in ("null", "") else val != "0"
+        return super().probe(name)
+
+    def get_volume(self, idx):
+        with self._lock:
+            try:
+                return int(self._load()["vol"][str(idx)])
+            except (KeyError, TypeError, ValueError):
+                raise DeviceError(f"mock volume for stream {idx} is missing/corrupt")
 
     def set_volume(self, idx, level):
-        d = self._load(); d["vol"][str(idx)] = max(0, min(15, int(level))); self._save(d)
+        with self._lock:
+            d = self._load(); d["vol"][str(idx)] = max(0, min(15, int(level))); self._save(d)
 
-    def battery(self): return self._load().get("battery")
+    def battery(self):
+        with self._lock:
+            return self._load().get("battery")
 
 
 def make_device(home: Path) -> Device:
@@ -598,16 +694,35 @@ CREATE TABLE IF NOT EXISTS reverts(journal_id INTEGER PRIMARY KEY, due REAL, sta
 
 
 def _secret(path: Path, n: int = 32) -> bytes:
-    if path.exists():
-        return path.read_bytes()
-    data = secrets.token_bytes(n)
-    try:
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    """Load or create a 32-byte secret. FAILS CLOSED on a short/empty file:
+    an empty HMAC key is a known key — anyone could mint macaroons offline.
+    (A crash between O_EXCL create and write leaves exactly that file.)"""
+    for _ in range(50):
+        if path.exists():
+            data = path.read_bytes()
+            if len(data) >= n:
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+                return data
+            # Possibly a concurrent creator mid-write; give it a moment.
+            time.sleep(0.02)
+            continue
+        data = secrets.token_bytes(n)
+        try:
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
         with os.fdopen(fd, "wb") as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         return data
-    except FileExistsError:
-        return path.read_bytes()
+    raise RuntimeError(
+        f"{path} exists but is shorter than {n} bytes (corrupt/truncated secret). "
+        "Refusing to start with a guessable key. Move it aside to regenerate "
+        "(existing tokens/admin token will stop working).")
 
 
 class Store:
@@ -628,6 +743,11 @@ class Store:
             c.executescript(SCHEMA)
         finally:
             c.close()
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(str(self.db_path) + suffix, 0o600)
+            except OSError:
+                pass
 
     def _conn(self) -> sqlite3.Connection:
         c = sqlite3.connect(str(self.db_path), timeout=15, isolation_level=None)
@@ -687,11 +807,15 @@ class Store:
 
     def verify_audit(self) -> dict:
         prev, n = "0" * 64, 0
-        for r in self.q("SELECT * FROM audit ORDER BY seq"):
-            row = {k: r[k] for k in ("ts", "agent", "lineage", "action", "target", "detail", "result", "reason")}
-            if r["prev"] != prev or r["hash"] != self._hash(prev, row):
-                return {"ok": False, "entries": n, "first_bad_seq": r["seq"]}
-            prev, n = r["hash"], n + 1
+        conn = self._conn()
+        try:
+            for r in conn.execute("SELECT * FROM audit ORDER BY seq"):  # streamed
+                row = {k: r[k] for k in ("ts", "agent", "lineage", "action", "target", "detail", "result", "reason")}
+                if r["prev"] != prev or r["hash"] != self._hash(prev, row):
+                    return {"ok": False, "entries": n, "first_bad_seq": r["seq"]}
+                prev, n = r["hash"], n + 1
+        finally:
+            conn.close()
         return {"ok": True, "entries": n, "head": prev[:16]}
 
 
@@ -725,7 +849,14 @@ class Gateway:
         self.dev = device or make_device(self.home)
         self.macs = Macaroons(self.store.secret)
         self.profiles = {p.name: p for p in load_profiles(self.home)}
-        self.revert_window = float(os.environ.get("WICK_REVERT_WINDOW", "90"))
+        try:
+            self.revert_window = float(os.environ.get("WICK_REVERT_WINDOW", "90"))
+        except ValueError:
+            raise InvalidRequest("WICK_REVERT_WINDOW must be a number of seconds")
+        if not math.isfinite(self.revert_window) or not (1 <= self.revert_window <= 3600):
+            # NaN here would make the revert process loop forever; <=0 reverts instantly.
+            raise InvalidRequest("WICK_REVERT_WINDOW must be finite, 1..3600 seconds")
+        self._write_lock = threading.RLock()  # serialize device writes in-process
         self.hooks: List[Callable[[Caller, str, str, dict], Optional[str]]] = [self._lockout_guard]
         self._handlers = {
             "get": self._h_get, "put": self._h_put, "toggle": self._h_toggle, "volume": self._h_volume,
@@ -735,6 +866,8 @@ class Gateway:
 
     # ---- identity ----
     def profile_for(self, name: str) -> Optional[Profile]:
+        if not isinstance(name, str) or len(name) > 80:
+            return None
         name = name.upper()
         if name in self.profiles:
             return self.profiles[name]
@@ -767,6 +900,8 @@ class Gateway:
     # ---- admin operations (human side) ----
     def mint(self, agent: str, ttl: Optional[float] = None, readonly: bool = False,
              targets: Optional[List[str]] = None, actions: Optional[List[str]] = None) -> dict:
+        if not isinstance(agent, str) or not isinstance(readonly, bool):
+            raise InvalidRequest("agent must be a string and readonly a boolean")
         prof = self.profile_for(agent)
         if not prof:
             raise InvalidRequest(f"unknown agent '{agent}'")
@@ -805,6 +940,10 @@ class Gateway:
         return {"released": agent.upper()}
 
     def approvals(self, status: Optional[str] = None) -> List[dict]:
+        # Lazily expire: a pending row past its TTL is not actionable and
+        # must not be presented to the human as if it were.
+        with self.store.tx() as c:
+            c.execute("UPDATE approvals SET status='expired' WHERE status='pending' AND expires < ?", (now(),))
         rows = self.store.q("SELECT * FROM approvals " + ("WHERE status=? " if status else "") + "ORDER BY ts DESC LIMIT 100",
                             (status,) if status else ())
         return [{**{k: r[k] for k in ("id", "agent", "lineage", "action", "target", "summary", "status", "decided_by")},
@@ -827,36 +966,60 @@ class Gateway:
             raise InvalidRequest(f"approval is already {r['status']}")
         if now() > r["expires"]:
             with self.store.tx() as c:
-                c.execute("UPDATE approvals SET status='expired' WHERE id=?", (aid,))
+                c.execute("UPDATE approvals SET status='expired' WHERE id=? AND status='pending'", (aid,))
             raise InvalidRequest("approval expired; the agent must ask again")
         if self.store.stop_state():
             raise MasterStopped("master stop is engaged; resume first")
+        # --- every check that can refuse runs BEFORE the claim, so a
+        # refusal leaves the row pending (decidable later) instead of
+        # stuck in 'approving' forever. ---
+        prof = self.profile_for(r["agent"])
+        if not prof:
+            raise InvalidRequest("requesting agent profile no longer exists")
+        if r["action"] not in ("put", "toggle", "volume"):
+            raise InvalidRequest(f"approval names unknown action {r['action']!r}")
+        try:
+            params = json.loads(r["params"])
+            assert isinstance(params, dict)
+        except Exception:
+            raise InvalidRequest("approval params are corrupt")
+        reason = params.pop("_reason", "")
+        caveats = params.pop("_caveats", [])
+        if not isinstance(caveats, list) or not all(_valid_caveat(c) for c in caveats):
+            caveats = []
+        if r["token_id"]:
+            if self.store.q("SELECT 1 FROM revoked WHERE id=?", (r["token_id"],)):
+                raise AuthError("the requesting token has been revoked")
+            tok = self.store.q("SELECT expires FROM tokens WHERE id=?", (r["token_id"],))
+            if tok and tok[0]["expires"] is not None and now() > tok[0]["expires"]:
+                raise AuthError("the requesting token has expired")
+            for cv in caveats:
+                if cv["t"] == "expires" and now() > cv["ts"]:
+                    raise AuthError("the requesting token has expired")
+        q = self.store.q("SELECT until FROM quarantine WHERE agent=?", (r["agent"],))
+        if q and q[0]["until"] > now():
+            raise Quarantined(f"{r['agent']} is quarantined; release it before approving")
+        caller = Caller(agent=r["agent"], profile=prof, lineage=r["lineage"], kind="agent",
+                        token_id=r["token_id"], caveats=caveats)
+        # Re-authorize against CURRENT policy + the token's own caveats:
+        # narrowing a profile after the request must narrow the approval.
+        self._authorize(caller, r["action"], r["target"])
         with self.store.tx() as c:
             n = c.execute("UPDATE approvals SET status='approving', decided_by=? WHERE id=? AND status='pending'", (by, aid)).rowcount
         if not n:
             raise InvalidRequest("approval was decided concurrently")
-        prof = self.profile_for(r["agent"])
-        if not prof:
-            raise InvalidRequest("requesting agent profile no longer exists")
-        if r["token_id"]:
-            tok = self.store.q("SELECT expires FROM tokens WHERE id=?", (r["token_id"],))
-            if tok and tok[0]["expires"] is not None and now() > tok[0]["expires"]:
-                raise AuthError("the requesting token has expired")
-        caller = Caller(agent=r["agent"], profile=prof, lineage=r["lineage"], kind="agent", token_id=r["token_id"])
-        params = json.loads(r["params"])
-        reason = params.pop("_reason", "")
         try:
-            if r["token_id"] and self.store.q("SELECT 1 FROM revoked WHERE id=?", (r["token_id"],)):
-                raise AuthError("the requesting token has been revoked")
             denial = self._run_hooks(caller, r["action"], r["target"], params)
             if denial:
                 raise PermissionDenied(denial)
             res = self._execute(caller, r["action"], params, reason, approved_by=by)
-        except GatewayError as e:
+        except Exception as e:
             with self.store.tx() as c:
-                c.execute("UPDATE approvals SET status='failed', result=? WHERE id=?", (str(e), aid))
+                c.execute("UPDATE approvals SET status='failed', result=? WHERE id=?", (str(e)[:500], aid))
             self.store.audit(by, caller.lineage, "approval", aid, str(e), "failed")
-            raise
+            if isinstance(e, GatewayError):
+                raise
+            raise DeviceError(f"approved action failed: {e}")
         with self.store.tx() as c:
             c.execute("UPDATE approvals SET status='executed', result=? WHERE id=?", (json.dumps(res), aid))
         self.store.audit(by, caller.lineage, "approval", aid, r["summary"], "approved+executed")
@@ -871,7 +1034,9 @@ class Gateway:
         return [self._undo_entry(r, by) for r in rows]
 
     def tail_audit(self, n: int = 20) -> List[dict]:
-        rows = self.store.q("SELECT * FROM audit ORDER BY seq DESC LIMIT ?", (max(1, min(int(n), 500)),))
+        if isinstance(n, bool) or not isinstance(n, int):
+            raise InvalidRequest("n must be an integer")
+        rows = self.store.q("SELECT * FROM audit ORDER BY seq DESC LIMIT ?", (max(1, min(n, 500)),))
         return [{k: r[k] for k in ("seq", "ts", "agent", "lineage", "action", "target", "detail", "result", "reason")}
                 for r in reversed(rows)]
 
@@ -896,7 +1061,7 @@ class Gateway:
         except ApprovalRequired:
             raise
         except GatewayError as e:
-            hint = ":".join(str(p[k]) for k in ("ns", "key", "name", "stream") if k in p)
+            hint = ":".join(str(p[k])[:80] for k in ("ns", "key", "name", "stream") if k in p)
             try:
                 self.store.audit(c.agent, c.lineage, action, hint or "-", str(e), "denied:" + e.code, _clean_reason(p.get("reason", "")))
             except Exception:
@@ -925,7 +1090,9 @@ class Gateway:
         cap, refill = c.profile.rate_capacity, c.profile.rate_refill
         with self.store.tx() as db:
             r = db.execute("SELECT tokens, ts FROM buckets WHERE agent=?", (c.agent,)).fetchone()
-            tokens = cap if r is None else min(cap, r["tokens"] + (t - r["ts"]) * refill)
+            # Elapsed clamped >=0: a backwards clock step must not drain
+            # (or, with a future ts, freeze) the bucket.
+            tokens = cap if r is None else max(0.0, min(cap, r["tokens"] + max(0.0, t - r["ts"]) * refill))
             if tokens < cost:
                 wait = (cost - tokens) / refill if refill > 0 else 3600.0
                 raise RateLimited(f"rate limit reached; retry in {wait:.1f}s", retry_after=round(wait, 1))
@@ -963,9 +1130,9 @@ class Gateway:
 
     @staticmethod
     def _check_id(ns: str, key: str) -> str:
-        if ns not in NAMESPACES:
+        if not isinstance(ns, str) or ns not in NAMESPACES:
             raise InvalidRequest(f"namespace must be one of {NAMESPACES}")
-        if not SAFE_ID.match(str(key)):
+        if not isinstance(key, str) or not SAFE_ID.match(key):
             raise InvalidRequest("setting name has characters that are not allowed")
         return f"{ns}:{key}"
 
@@ -1005,26 +1172,49 @@ class Gateway:
 
     def _run_hooks(self, c: Caller, action: str, target: str, params: dict) -> Optional[str]:
         for h in self.hooks:
-            msg = h(c, action, target, params)
+            try:
+                # Copy: a hook must never mutate the already-authorized,
+                # already-normalized params that _execute will apply.
+                msg = h(c, action, target, dict(params))
+            except GatewayError:
+                raise
+            except Exception:
+                return "policy hook failed; refusing (fail closed)"
             if msg:
-                return msg
+                return str(msg)[:300]
         return None
 
     # ---- approvals ----
     def _approval_gate(self, c: Caller, action: str, target: str, params: dict, reason: str, wait: float, summary: str):
+        if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not math.isfinite(wait):
+            raise InvalidRequest("wait must be a finite number of seconds")
         if not any(fnmatch.fnmatchcase(target, x) for x in c.profile.approval):
             return None
         if c.kind == "local" and sys.stdin is not None and sys.stdin.isatty():
             if input(f"[APPROVAL] {summary}? [y/N] ").strip().lower() == "y":
                 return self._execute(c, action, params, reason, approved_by="tty")
             raise PermissionDenied("not approved")
-        aid = secrets.token_hex(4)
-        with self.store.tx() as db:
-            db.execute("INSERT INTO approvals VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                       (aid, now(), now() + APPROVAL_TTL, c.agent, c.lineage, c.token_id, action, target,
-                        json.dumps({**params, "_reason": reason}), summary, "pending", None, None))
+        # 64-bit ids: 32-bit ids collide against the ever-growing history
+        # table (birthday bound) and a collision used to 500 the request.
+        aid = None
+        for _ in range(5):
+            candidate = secrets.token_hex(8)
+            try:
+                with self.store.tx() as db:
+                    db.execute("DELETE FROM approvals WHERE status NOT IN ('pending','approving') AND ts < ?",
+                               (now() - 90 * 86400,))
+                    db.execute("INSERT INTO approvals VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (candidate, now(), now() + APPROVAL_TTL, c.agent, c.lineage, c.token_id, action, target,
+                                json.dumps({**params, "_reason": reason, "_caveats": c.caveats}),
+                                summary, "pending", None, None))
+                aid = candidate
+                break
+            except sqlite3.IntegrityError:
+                continue
+        if aid is None:
+            raise DeviceError("could not allocate an approval id")
         self._log(c, "approval", target, summary, "pending:" + aid, reason)
-        deadline = now() + min(max(float(wait or 0), 0.0), 120.0)
+        deadline = now() + min(max(float(wait), 0.0), 120.0)
         while now() < deadline:
             time.sleep(0.25)
             r = self.store.q("SELECT status, result FROM approvals WHERE id=?", (aid,))[0]
@@ -1074,13 +1264,17 @@ class Gateway:
 
     def _h_toggle(self, c: Caller, name: str, state: Any, reason: str = "", wait: float = 0) -> dict:
         self._gate(c, "toggle")
-        name = str(name).lower()
+        if not isinstance(name, str):
+            raise InvalidRequest("toggle name must be a string")
+        name = name.lower()
         if name not in TOGGLES:
             raise InvalidRequest(f"unknown toggle; choose from {', '.join(TOGGLES)}")
-        s = str(state).lower()
-        if s not in ("on", "off", "true", "false", "1", "0"):
+        if isinstance(state, bool):
+            on = state
+        elif isinstance(state, str) and state.lower() in ("on", "off", "true", "false", "1", "0"):
+            on = state.lower() in ("on", "true", "1")
+        else:
             raise InvalidRequest("state must be on or off")
-        on = s in ("on", "true", "1")
         target = f"toggle:{name}"
         self._authorize(c, "toggle", target)
         reason = self._need_reason(c, reason)
@@ -1094,10 +1288,12 @@ class Gateway:
 
     def _h_volume(self, c: Caller, stream: str, level: Any, reason: str = "", wait: float = 0) -> dict:
         self._gate(c, "volume")
-        stream = str(stream).lower()
+        if not isinstance(stream, str):
+            raise InvalidRequest("stream must be a string")
+        stream = stream.lower()
         if stream not in STREAMS:
             raise InvalidRequest(f"stream must be one of {', '.join(STREAMS)}")
-        if not re.fullmatch(r"\d{1,2}", str(level)) or int(level) > 30:
+        if isinstance(level, bool) or not re.fullmatch(r"\d{1,2}", str(level)) or int(level) > 30:
             raise InvalidRequest("level must be a whole number from 0 to 30")
         target = f"volume:{stream}"
         self._authorize(c, "volume", target)
@@ -1113,10 +1309,17 @@ class Gateway:
     def _h_snapshot(self, c: Caller, reason: str = "") -> dict:
         self._gate(c, "snapshot")
         out: Dict[str, Any] = {}
+        errors: List[str] = []
         for ns, key in SNAPSHOT_KEYS:
             t = f"{ns}:{key}"
             if self._can(c, "get", t):
-                out[t] = self.dev.get(ns, key)
+                try:
+                    out[t] = self.dev.get(ns, key)
+                except DeviceError:
+                    out[t] = None
+                    errors.append(t)
+        if errors:
+            out["errors"] = errors
         out["device:battery_level"] = self.dev.battery()
         self._log(c, "snapshot", "-", f"{len(out)} values", "ok", _clean_reason(reason))
         return out
@@ -1126,7 +1329,7 @@ class Gateway:
         self._gate(c, "spawn")
         if not c.token:
             raise InvalidRequest("spawn needs a token; local callers have none")
-        if not SAFE_LABEL.match(str(label)):
+        if not isinstance(label, str) or not SAFE_LABEL.match(label):
             raise InvalidRequest("label must be 1-32 chars of letters, digits, _ . -")
         if c.gens + 1 > c.depth_max:
             raise PermissionDenied(f"{c.lineage} cannot spawn deeper (max delegation depth is {c.depth_max})")
@@ -1150,7 +1353,15 @@ class Gateway:
 
     # ---- execution ----
     def _execute(self, c: Caller, action: str, params: dict, reason: str, approved_by: Optional[str] = None) -> dict:
-        fn = {"put": self._x_put, "toggle": self._x_toggle, "volume": self._x_volume}[action]
+        fn = {"put": self._x_put, "toggle": self._x_toggle, "volume": self._x_volume}.get(action)
+        if fn is None:
+            raise InvalidRequest(f"unknown executable action {action!r}")
+        # Serialize device writes: before/after journaling is only truthful
+        # if two writes cannot interleave around the device calls.
+        with self._write_lock:
+            return self._execute_locked(c, fn, params, reason, approved_by)
+
+    def _execute_locked(self, c, fn, params, reason, approved_by):
         # A human who explicitly approved a change has already judged it, so no auto-revert is armed.
         res = fn(c, params, reason + (f" [approved by {approved_by}]" if approved_by else ""), bool(approved_by))
         if approved_by:
@@ -1168,7 +1379,10 @@ class Gateway:
         spec = SETTINGS[target]
         before = self.dev.get(ns, key)
         self.dev.put(ns, key, value)
-        after = self.dev.get(ns, key)
+        try:
+            after = self.dev.get(ns, key)
+        except DeviceError:
+            after = "unverified"
         ok = spec.same(after, value)
         jid = self._journal(c, "put", target, before, after)
         self._log(c, "put", target, f"{before} -> {after}", "ok" if ok else "unverified", reason)
@@ -1187,7 +1401,11 @@ class Gateway:
         self.dev.toggle(name, on)
         after: Optional[bool] = None
         for _ in range(12):
-            after = self.dev.probe(name)
+            try:
+                after = self.dev.probe(name)
+            except DeviceError:
+                after = None
+                break
             if after is None or after == on:
                 break
             time.sleep(0.25)
@@ -1207,10 +1425,14 @@ class Gateway:
         target = f"volume:{p['stream']}"
         before = self.dev.get_volume(idx)
         self.dev.set_volume(idx, level)
-        after = self.dev.get_volume(idx)
+        try:
+            after: Any = self.dev.get_volume(idx)
+            verified = after == level
+        except DeviceError:
+            after, verified = "unverified", False
         jid = self._journal(c, "volume", target, before, after)
-        self._log(c, "volume", target, f"{before} -> {after}", "ok", reason)
-        return {"stream": p["stream"], "before": before, "after": after, "journal_id": jid}
+        self._log(c, "volume", target, f"{before} -> {after}", "ok" if verified else "unverified", reason)
+        return {"stream": p["stream"], "before": before, "after": after, "verified": verified, "journal_id": jid}
 
     # ---- confirm-or-revert and undo ----
     def _arm_revert(self, c: Caller, jid: int) -> Optional[float]:
@@ -1219,9 +1441,18 @@ class Gateway:
         due = now() + self.revert_window
         with self.store.tx() as db:
             db.execute("INSERT OR REPLACE INTO reverts VALUES(?,?,?)", (jid, due, "armed"))
-        proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_revert", str(jid)],
-                         env=dict(os.environ, WICK_HOME=str(self.home)), start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_revert", str(jid)],
+                             env=dict(os.environ, WICK_HOME=str(self.home)), start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            # The change is already applied+journaled; a spawn failure must
+            # not report failure for it. Mark the revert failed + audit so
+            # the gap is visible, and tell the caller no window is armed.
+            with self.store.tx() as db:
+                db.execute("UPDATE reverts SET state='failed' WHERE journal_id=?", (jid,))
+            self.store.audit(c.agent, c.lineage, "revert", str(jid), f"could not spawn revert process: {e}", "failed")
+            return None
         self._procs = [p for p in getattr(self, "_procs", []) if p.poll() is None] + [proc]
         # Reaper: hold the Popen reference until wait() reaps the child, so a
         # garbage-collected Gateway never leaks a zombie / ResourceWarning.
@@ -1242,7 +1473,12 @@ class Gateway:
             n = db.execute("UPDATE reverts SET state='reverting' WHERE journal_id=? AND state='armed'", (jid,)).rowcount
         if not n:
             return
-        entry = self.store.q("SELECT * FROM journal WHERE id=?", (jid,))[0]
+        rows = self.store.q("SELECT * FROM journal WHERE id=?", (jid,))
+        if not rows:
+            with self.store.tx() as db:
+                db.execute("UPDATE reverts SET state='failed' WHERE journal_id=?", (jid,))
+            return
+        entry = rows[0]
         try:
             self._undo_entry(entry, "AUTO-REVERT")
             state = "reverted"
@@ -1252,54 +1488,163 @@ class Gateway:
         with self.store.tx() as db:
             db.execute("UPDATE reverts SET state=? WHERE journal_id=?", (state, jid))
 
+    def _sweep_reverts(self, spawn: bool = True) -> List[int]:
+        """Re-arm confirm-or-revert watchers after a restart/reboot.
+
+        The detached revert process does not survive a reboot; without a
+        sweep, an armed revert would simply never fire. Called by serve().
+        spawn=False runs due reverts inline (tests / one-shot CLI use)."""
+        rows = self.store.q("SELECT journal_id FROM reverts WHERE state='armed'")
+        jids = [r["journal_id"] for r in rows]
+        for jid in jids:
+            if spawn:
+                try:
+                    proc = subprocess.Popen(
+                        [sys.executable, str(Path(__file__).resolve()), "_revert", str(jid)],
+                        env=dict(os.environ, WICK_HOME=str(self.home)), start_new_session=True,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    threading.Thread(target=proc.wait, daemon=True,
+                                     name=f"wick-revert-reaper-{jid}").start()
+                except OSError:
+                    pass  # next serve() sweeps again; row stays armed
+            else:
+                self.run_revert(jid)
+        return jids
+
     def _undo_entry(self, e: sqlite3.Row, by: str) -> dict:
         kind, target, before = e["kind"], e["target"], e["before"]
-        if kind == "put":
-            ns, key = target.split(":", 1)
-            if before == "null":
-                self.dev.delete(ns, key)
-            else:
-                self.dev.put(ns, key, before)
-        elif kind == "toggle":
-            if before not in ("on", "off"):
-                raise InvalidRequest(f"cannot undo {target}: the previous state was unknown")
-            self.dev.toggle(target.split(":", 1)[1], before == "on")
-        elif kind == "volume":
-            self.dev.set_volume(STREAMS[target.split(":", 1)[1]], int(before))
+        # Claim first (atomic): two concurrent undos of one entry must not
+        # both restore. Released again if the device write fails.
         with self.store.tx() as db:
-            db.execute("UPDATE journal SET undone=1 WHERE id=?", (e["id"],))
+            claimed = db.execute(
+                "UPDATE journal SET undone=1 WHERE id=? AND undone=0", (e["id"],)).rowcount
+        if not claimed:
+            raise InvalidRequest(f"journal entry {e['id']} was already undone")
+        try:
+            with self._write_lock:
+                if kind == "put":
+                    ns, key = target.split(":", 1)
+                    if ns not in NAMESPACES or not SAFE_ID.match(key):
+                        raise InvalidRequest(f"corrupt journal target {target!r}")
+                    if before == "null":
+                        self.dev.delete(ns, key)
+                    else:
+                        self.dev.put(ns, key, before)
+                elif kind == "toggle":
+                    name = target.split(":", 1)[1] if ":" in target else ""
+                    if name not in TOGGLES:
+                        raise InvalidRequest(f"corrupt journal target {target!r}")
+                    if before not in ("on", "off"):
+                        raise InvalidRequest(f"cannot undo {target}: the previous state was unknown")
+                    self.dev.toggle(name, before == "on")
+                elif kind == "volume":
+                    stream = target.split(":", 1)[1] if ":" in target else ""
+                    if stream not in STREAMS:
+                        raise InvalidRequest(f"corrupt journal target {target!r}")
+                    try:
+                        level = int(before)
+                    except (TypeError, ValueError):
+                        raise InvalidRequest(f"corrupt journal volume value {before!r}")
+                    self.dev.set_volume(STREAMS[stream], level)
+                else:
+                    raise InvalidRequest(f"corrupt journal kind {kind!r}")
+        except BaseException:
+            with self.store.tx() as db:
+                db.execute("UPDATE journal SET undone=0 WHERE id=?", (e["id"],))
+            raise
+        with self.store.tx() as db:
             db.execute("UPDATE reverts SET state='reverted' WHERE journal_id=? AND state='armed'", (e["id"],))
         self.store.audit(by, e["lineage"], "undo", target, f"restored {before}", "ok")
         return {"journal_id": e["id"], "target": target, "restored": before}
 
     # ---- admin routing for the HTTP API ----
     def admin_route(self, name: str, p: dict) -> Any:
+        def _id(key: str = "id") -> str:
+            v = p.get(key)
+            if not isinstance(v, str) or not (0 < len(v) <= 128):
+                raise InvalidRequest(f"{key} must be a short string")
+            return v
+
+        def _int(key: str, default: int) -> int:
+            v = p.get(key, default)
+            if isinstance(v, bool):
+                raise InvalidRequest(f"{key} must be an integer")
+            if isinstance(v, str) and re.fullmatch(r"-?\d{1,9}", v):
+                return int(v)
+            if isinstance(v, int):
+                return v
+            raise InvalidRequest(f"{key} must be an integer")
+
+        def _readonly() -> bool:
+            v = p.get("readonly", False)
+            if not isinstance(v, bool):
+                # "false" the string is truthy in Python; never guess here.
+                raise InvalidRequest("readonly must be a boolean")
+            return v
+
         routes: Dict[str, Callable[[], Any]] = {
-            "stop": lambda: self.stop("ADMIN-API", p.get("reason", "")),
+            "stop": lambda: self.stop("ADMIN-API", _clean_reason(p.get("reason", ""))),
             "resume": lambda: self.resume("ADMIN-API"),
-            "approve": lambda: self.approve(str(p["id"]), "ADMIN-API"),
-            "deny": lambda: self.deny(str(p["id"]), "ADMIN-API"),
-            "undo": lambda: self.undo(int(p.get("n", 1)), p.get("agent"), "ADMIN-API"),
-            "revoke": lambda: self.revoke(str(p["id"])),
-            "release": lambda: self.release(str(p["agent"])),
-            "mint": lambda: self.mint(str(p["agent"]), p.get("ttl"), bool(p.get("readonly")), p.get("targets"), p.get("actions")),
-            "approvals": lambda: self.approvals(p.get("status")),
-            "audit": lambda: self.tail_audit(int(p.get("n", 20))),
+            "approve": lambda: self.approve(_id(), "ADMIN-API"),
+            "deny": lambda: self.deny(_id(), "ADMIN-API"),
+            "undo": lambda: self.undo(_int("n", 1),
+                                      p.get("agent") if isinstance(p.get("agent"), str) else None,
+                                      "ADMIN-API"),
+            "revoke": lambda: self.revoke(_id()),
+            "release": lambda: self.release(_id("agent")),
+            "mint": lambda: self.mint(_id("agent"), p.get("ttl"), _readonly(),
+                                      p.get("targets"), p.get("actions")),
+            "approvals": lambda: self.approvals(
+                p.get("status") if p.get("status") in
+                ("pending", "approving", "executed", "denied", "expired", "failed") else None),
+            "audit": lambda: self.tail_audit(_int("n", 20)),
             "verify": self.verify_audit,
         }
         if name not in routes:
             raise InvalidRequest("unknown admin route")
-        try:
-            return routes[name]()
-        except KeyError as e:
-            raise InvalidRequest(f"missing parameter {e}")
+        return routes[name]()
 
     # ---- HTTP API ----
     def serve(self, host: str = "127.0.0.1", port: int = 8787, cors_origin: Optional[str] = None, block: bool = True):
+        if not isinstance(host, str) or not host:
+            raise InvalidRequest("host must be a non-empty string")
+        if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
+            raise InvalidRequest("port must be an integer in 0..65535")
+        if cors_origin == "*":
+            # Wildcard CORS + bearer tokens: any website could spend a
+            # leaked token from the victim's browser. Name the origin.
+            raise InvalidRequest("cors_origin must be an explicit origin, not '*'")
         gw = self
+        # Bounded concurrency: ThreadingHTTPServer otherwise spawns a
+        # thread per connection and a slow adb call (15s) per request is
+        # a thread-exhaustion lever.
+        slots = threading.BoundedSemaphore(32)
+        # Failed-auth throttle per source IP (bounded table, pruned).
+        auth_fails: Dict[str, List[float]] = {}
+        auth_lock = threading.Lock()
+
+        def auth_throttled(ip: str) -> bool:
+            t = now()
+            with auth_lock:
+                hits = [x for x in auth_fails.get(ip, []) if t - x < 60]
+                auth_fails[ip] = hits
+                return len(hits) >= 20
+
+        def auth_failed(ip: str) -> None:
+            t = now()
+            with auth_lock:
+                if len(auth_fails) > 1024:  # prune stale entries, hard bound
+                    for k in [k for k, v in auth_fails.items() if not v or t - v[-1] >= 60]:
+                        del auth_fails[k]
+                auth_fails.setdefault(ip, []).append(t)
+
+        def auth_ok(ip: str) -> None:
+            with auth_lock:
+                auth_fails.pop(ip, None)
 
         class H(BaseHTTPRequestHandler):
             server_version = "WickGateway/" + VERSION
+            sys_version = ""  # do not advertise the Python version
             timeout = 10  # slow-loris guard on request reads
 
             def log_message(self, *a):  # silence default stderr logging
@@ -1307,22 +1652,44 @@ class Gateway:
 
             def _send(self, code: int, obj: dict) -> None:
                 body = json.dumps(obj, default=str).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                if cors_origin:
-                    self.send_header("Access-Control-Allow-Origin", cors_origin)
-                    self.send_header("Vary", "Origin")
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    if cors_origin:
+                        self.send_header("Access-Control-Allow-Origin", cors_origin)
+                        self.send_header("Vary", "Origin")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass  # client vanished; nothing useful left to do
 
             def _handle(self, method: str) -> None:
+                if not slots.acquire(blocking=False):
+                    self._send(503, {"ok": False, "error": "busy", "message": "too many concurrent requests"})
+                    return
                 try:
+                    self._dispatch(method)
+                finally:
+                    slots.release()
+
+            def _dispatch(self, method: str) -> None:
+                ip = self.client_address[0] if self.client_address else "?"
+                try:
+                    if self.headers.get("Transfer-Encoding"):
+                        # BaseHTTPRequestHandler does not decode chunked
+                        # bodies; accepting TE invites request smuggling
+                        # behind any proxy. Content-Length only.
+                        raise InvalidRequest("Transfer-Encoding is not accepted; use Content-Length")
                     url = urlparse(self.path)
                     h = self.headers.get("Authorization", "")
                     tok = h[7:].strip() if h.lower().startswith("bearer ") else ""
+                    if auth_throttled(ip):
+                        self._send(429, {"ok": False, "error": "rate_limited",
+                                         "message": "too many failed auth attempts; wait a minute"})
+                        return
                     params: dict = {}
                     if method == "POST":
                         n = int(self.headers.get("Content-Length") or 0)
@@ -1336,14 +1703,31 @@ class Gateway:
                     else:
                         params = {k: v[0] for k, v in parse_qs(url.query).items()}
                     if url.path.startswith("/v1/admin/"):
+                        route = url.path[len("/v1/admin/"):]
+                        if method == "GET" and route not in ("approvals", "audit", "verify"):
+                            self._send(405, {"ok": False, "error": "invalid",
+                                             "message": "admin mutations require POST"})
+                            return
                         if not tok or not hmac.compare_digest(tok, gw.store.admin_token):
+                            auth_failed(ip)
                             raise AuthError("admin token required")
-                        result = gw.admin_route(url.path[len("/v1/admin/"):], params)
+                        auth_ok(ip)
+                        result = gw.admin_route(route, params)
                     else:
                         action = url.path[len("/v1/"):] if url.path.startswith("/v1/") else ""
                         if action not in AGENT_ACTIONS:
                             raise InvalidRequest("unknown route")
-                        result = gw.call(gw.caller_from_token(tok), action, **params)
+                        if method == "GET" and action not in ("get", "status", "snapshot"):
+                            self._send(405, {"ok": False, "error": "invalid",
+                                             "message": "state-changing actions require POST"})
+                            return
+                        try:
+                            caller = gw.caller_from_token(tok)
+                        except AuthError:
+                            auth_failed(ip)
+                            raise
+                        auth_ok(ip)
+                        result = gw.call(caller, action, **params)
                     self._send(200, {"ok": True, "result": result})
                 except ApprovalRequired as e:
                     self._send(202, {"ok": False, "error": e.code, "approval_id": e.approval_id, "message": str(e)})
@@ -1357,24 +1741,56 @@ class Gateway:
             def do_GET(self): self._handle("GET")
             def do_POST(self): self._handle("POST")
 
+            def _method_not_allowed(self):
+                self._send(405, {"ok": False, "error": "invalid", "message": "method not allowed"})
+
+            do_PUT = _method_not_allowed
+            do_DELETE = _method_not_allowed
+            do_PATCH = _method_not_allowed
+
             def do_OPTIONS(self):
-                self.send_response(204)
-                if cors_origin:
-                    self.send_header("Access-Control-Allow-Origin", cors_origin)
-                    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.end_headers()
+                try:
+                    self.send_response(204)
+                    if cors_origin:
+                        self.send_header("Access-Control-Allow-Origin", cors_origin)
+                        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    self.end_headers()
+                except OSError:
+                    pass
 
         ThreadingHTTPServer.daemon_threads = True
         srv = ThreadingHTTPServer((host, port), H)
         if host not in ("127.0.0.1", "localhost", "::1"):
             print("WARNING: serving on a non-loopback address without TLS. Put it behind a TLS "
                   "reverse proxy or a private tunnel.", file=sys.stderr)
+        # Restart safety: re-arm confirm-or-revert watchers that a reboot
+        # or crash may have killed while their rows stayed 'armed'.
+        try:
+            gw._sweep_reverts(spawn=True)
+        except Exception:
+            pass
         if block:
+            import signal as _signal
+            old_term = None
+            if threading.current_thread() is threading.main_thread():
+                def _on_term(signum, frame):
+                    threading.Thread(target=srv.shutdown, daemon=True).start()
+                try:
+                    old_term = _signal.signal(_signal.SIGTERM, _on_term)
+                except (ValueError, OSError):
+                    old_term = None
             try:
                 srv.serve_forever()
+            except KeyboardInterrupt:
+                pass
             finally:
                 srv.server_close()
+                if old_term is not None:
+                    try:
+                        _signal.signal(_signal.SIGTERM, old_term)
+                    except (ValueError, OSError):
+                        pass
             return srv
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         return srv
@@ -1503,6 +1919,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     except GatewayError as e:
         print(json.dumps({"error": e.code, "message": str(e), **e.extra}), file=sys.stderr)
         return e.exit_code
+    except BrokenPipeError:
+        return 1
+    except (sqlite3.Error, OSError) as e:
+        # No tracebacks (paths/internals) for ordinary operational failures.
+        print(json.dumps({"error": "operational", "message": str(e)[:300]}), file=sys.stderr)
+        return 6
 
 
 if __name__ == "__main__":
